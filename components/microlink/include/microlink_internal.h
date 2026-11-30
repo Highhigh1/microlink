@@ -353,7 +353,9 @@ typedef struct {
     bool has_direct_path;
     bool best_is_v6;
     uint8_t best_ip6[16];
-    uint64_t best_pong_ms;          /* Last direct pong from the best path itself */
+    uint64_t best_pong_ms;          /* When the best path last answered or took over */
+    uint8_t best_missed;            /* Pings in a row since then that another path
+                                     * answered and the best path did not */
     uint64_t last_reflex_ping_ms;   /* Last ping back to where a direct ping came from */
 
     /* WireGuard peer index in wireguard-lwip */
