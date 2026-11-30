@@ -82,6 +82,14 @@ static const char *ep_fmt(bool v6, uint32_t ip, const uint8_t *ip6, uint16_t por
     return buf;
 }
 
+/* A peer's host name up to the first dot: the tailnet suffix is the same for
+ * every peer, and the board keeps INFO lines in a log that cuts each line at
+ * 160 bytes (kvm_wifi.c), which a full name and two IPv6 endpoints exceed */
+static int host_label_len(const char *h) {
+    const char *d = strchr(h, '.');
+    return d ? (int)(d - h) : (int)strlen(h);
+}
+
 /* The lwIP form wireguard-lwip keeps a peer's endpoint in */
 static void ep_to_ipaddr(bool v6, uint32_t ip, const uint8_t *ip6, ip_addr_t *out) {
     if (v6) {
@@ -1081,8 +1089,8 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
                 int ret = disco_send_ep(ml, ping_pkt, ping_len, pkt->src_is_v6, pkt->src_ip,
                                         pkt->src_ip6, pkt->src_port);
                 char eb[64];
-                ESP_LOGI(TAG, "DISCO ping back to %s at %s (it pinged us from there, ret=%d)",
-                         p->hostname,
+                ESP_LOGI(TAG, "DISCO ping back to %.*s at %s (it pinged us from there, ret=%d)",
+                         host_label_len(p->hostname), p->hostname,
                          ep_fmt(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, pkt->src_port,
                                 eb, sizeof(eb)), ret);
             }
@@ -1147,15 +1155,17 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
              * side of a change are DEBUG (the board copies INFO lines into the
              * in-memory log behind /api/wifi/log) */
             if (!p->has_direct_path) {
-                ESP_LOGI(TAG, "Direct path to %s: %s (RTT %llu ms)", p->hostname, eb,
-                         (unsigned long long)rtt_ms);
+                ESP_LOGI(TAG, "Direct path to %.*s: %s (RTT %llu ms)",
+                         host_label_len(p->hostname), p->hostname, eb, (unsigned long long)rtt_ms);
             } else if (!same) {
+                /* Most telling first: the board's in-memory log cuts lines */
                 char ob[64];
-                ESP_LOGI(TAG, "Direct path to %s: %s (RTT %llu ms), was %s (%s)", p->hostname, eb,
-                         (unsigned long long)rtt_ms,
+                ESP_LOGI(TAG, "Direct path to %.*s: %s (%s; was %s), RTT %llu ms",
+                         host_label_len(p->hostname), p->hostname, eb,
+                         p->best_missed >= ML_DISCO_BEST_MISSED_ROUNDS ? "old one stopped answering"
+                                                                        : "ranks higher",
                          ep_fmt(p->best_is_v6, p->best_ip, p->best_ip6, p->best_port, ob, sizeof(ob)),
-                         p->best_missed >= ML_DISCO_BEST_MISSED_ROUNDS ? "it stopped answering"
-                                                                        : "this one ranks higher");
+                         (unsigned long long)rtt_ms);
             }
             p->best_is_v6 = pkt->src_is_v6;
             p->best_ip = pkt->src_is_v6 ? 0 : pkt->src_ip;
@@ -1654,8 +1664,7 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
                 if (w < 0) break;
                 ll += (size_t)w;
             }
-            ESP_LOGI(TAG, "CallMeMaybe endpoints now %d (%d IPv6): %s (first to %s)",
-                     ep_count, ep6_count, list, p->hostname);
+            ESP_LOGI(TAG, "CallMeMaybe endpoints now %d (%d IPv6): %s", ep_count, ep6_count, list);
         } else {
             ESP_LOGD(TAG, "CallMeMaybe sent to %s (%d endpoints, %d IPv6)", p->hostname,
                      ep_count, ep6_count);
