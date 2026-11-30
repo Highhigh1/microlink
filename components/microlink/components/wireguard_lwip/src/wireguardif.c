@@ -167,12 +167,10 @@ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct
 			WG_DEBUG("[WG_OUT] mem_malloc OK, copying pbuf\n");
 		
 			pbuf_copy_partial(q, data, q->tot_len, 0);
-			// Convert lwIP IP address to network byte order uint32_t
-			uint32_t dest_ip = ip4_addr_get_u32(ip_2_ip4(&peer->ip));
-			WG_DEBUG("[WG_OUT] Calling udp_output_fn, dest_ip=0x%08lx port=%u len=%u\n",
-			       (unsigned long)dest_ip, peer->port, (unsigned)q->tot_len);
-		
-			err_t result = device->udp_output_fn(dest_ip, peer->port, data, q->tot_len, device->udp_output_ctx);
+			WG_DEBUG("[WG_OUT] Calling udp_output_fn, dest=%s port=%u len=%u\n",
+			       ipaddr_ntoa(&peer->ip), peer->port, (unsigned)q->tot_len);
+
+			err_t result = device->udp_output_fn(&peer->ip, peer->port, data, q->tot_len, device->udp_output_ctx);
 			WG_DEBUG("[WG_OUT] udp_output_fn returned %d\n", result);
 		
 			mem_free(data);
@@ -196,8 +194,7 @@ static err_t wireguardif_device_output(struct wireguard_device *device, struct p
 		uint8_t *data = (uint8_t *)mem_malloc(q->tot_len);
 		if (data) {
 			pbuf_copy_partial(q, data, q->tot_len, 0);
-			uint32_t dest_ip = ip4_addr_get_u32(ip_2_ip4(ipaddr));
-			err_t result = device->udp_output_fn(dest_ip, port, data, q->tot_len, device->udp_output_ctx);
+			err_t result = device->udp_output_fn(ipaddr, port, data, q->tot_len, device->udp_output_ctx);
 			mem_free(data);
 			return result;
 		}

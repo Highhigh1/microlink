@@ -49,8 +49,10 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     return PKT_UNKNOWN;
 }
 
+/* src_ip6 != NULL: the packet came in on disco_sock6 from that IPv6 address
+ * (src_ip is then 0) */
 static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
-                              uint32_t src_ip, uint16_t src_port) {
+                              uint32_t src_ip, const uint8_t *src_ip6, uint16_t src_port) {
     pkt_type_t type = classify_packet(data, len);
 
     /* Per-packet trace, kept at DEBUG. At INFO this line is emitted for every
@@ -72,7 +74,9 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
         .src_ip = src_ip,
         .src_port = src_port,
         .via_derp = false,
+        .src_is_v6 = (src_ip6 != NULL),
     };
+    if (src_ip6) memcpy(pkt.src_ip6, src_ip6, 16);
 
     switch (type) {
     case PKT_STUN:
@@ -116,6 +120,12 @@ void ml_net_io_task(void *arg) {
         if (ml->disco_sock4 >= 0) {
             FD_SET(ml->disco_sock4, &read_fds);
             if (ml->disco_sock4 > max_fd) max_fd = ml->disco_sock4;
+        }
+
+        /* Add its IPv6 twin */
+        if (ml->disco_sock6 >= 0) {
+            FD_SET(ml->disco_sock6, &read_fds);
+            if (ml->disco_sock6 > max_fd) max_fd = ml->disco_sock6;
         }
 
         /* Add STUN socket (IPv4) */
@@ -164,7 +174,25 @@ void ml_net_io_task(void *arg) {
                 memcpy(pkt_data, udp_buf, n);
                 uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
                 uint16_t src_port = ntohs(src_addr.sin_port);
-                route_udp_packet(ml, pkt_data, n, src_ip, src_port);
+                route_udp_packet(ml, pkt_data, n, src_ip, NULL, src_port);
+            }
+        }
+
+        /* Same for the IPv6 twin: DISCO and WireGuard from peers' IPv6
+         * endpoints, and answers to IPv6 STUN probes sent from it. */
+        if (ml->disco_sock6 >= 0 && FD_ISSET(ml->disco_sock6, &read_fds)) {
+            for (int drained = 0; drained < 32; drained++) {
+                struct sockaddr_in6 src_addr6;
+                socklen_t addr_len = sizeof(src_addr6);
+                int n = ml_recvfrom(ml->disco_sock6, udp_buf, sizeof(udp_buf),
+                                    MSG_DONTWAIT,
+                                    (struct sockaddr *)&src_addr6, &addr_len);
+                if (n <= 0) break;
+                uint8_t *pkt_data = malloc(n);
+                if (!pkt_data) break;
+                memcpy(pkt_data, udp_buf, n);
+                route_udp_packet(ml, pkt_data, n, 0, src_addr6.sin6_addr.s6_addr,
+                                 ntohs(src_addr6.sin6_port));
             }
         }
 

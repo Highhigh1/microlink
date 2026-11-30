@@ -60,6 +60,63 @@ static inline bool is_lan_ip(uint32_t ip) {
            (((ip >> 16) & 0xFFF0) == 0xAC10);          /* 172.16-31.x.x */
 }
 
+/* ============================================================================
+ * Direct-path addresses
+ *
+ * A direct endpoint is IPv4 (uint32_t, host byte order) or IPv6 (16 bytes,
+ * network order), told apart by a flag, as in the peer endpoint table.
+ * ========================================================================== */
+
+/* "a.b.c.d:port" or "[v6]:port", for logs */
+static const char *ep_fmt(bool v6, uint32_t ip, const uint8_t *ip6, uint16_t port,
+                          char *buf, size_t n) {
+    if (v6) {
+        char a[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, ip6, a, sizeof(a))) strcpy(a, "?");
+        snprintf(buf, n, "[%s]:%u", a, (unsigned)port);
+    } else {
+        snprintf(buf, n, "%u.%u.%u.%u:%u",
+                 (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+                 (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF), (unsigned)port);
+    }
+    return buf;
+}
+
+/* The lwIP form wireguard-lwip keeps a peer's endpoint in */
+static void ep_to_ipaddr(bool v6, uint32_t ip, const uint8_t *ip6, ip_addr_t *out) {
+    if (v6) {
+        ip_addr_set_zero_ip6(out);      /* also clears the zone: global addresses have none */
+        memcpy(ip_2_ip6(out)->addr, ip6, 16);
+    } else {
+        IP_SET_TYPE_VAL(*out, IPADDR_TYPE_V4);
+        ip4_addr_set_u32(ip_2_ip4(out), htonl(ip));
+    }
+}
+
+/* A direct packet's source is usable as a reply / path address */
+static inline bool pkt_src_valid(const ml_rx_packet_t *pkt) {
+    return !pkt->via_derp && pkt->src_port != 0 && (pkt->src_is_v6 || pkt->src_ip != 0);
+}
+
+static inline bool peer_best_valid(const ml_peer_t *p) {
+    return p->best_port != 0 && (p->best_is_v6 || p->best_ip != 0);
+}
+
+static inline bool peer_best_is(const ml_peer_t *p, bool v6, uint32_t ip,
+                                const uint8_t *ip6, uint16_t port) {
+    if (p->best_port != port || p->best_is_v6 != v6) return false;
+    return v6 ? memcmp(p->best_ip6, ip6, 16) == 0 : p->best_ip == ip;
+}
+
+/* Which direct path to keep when several answer. A peer on the same LAN
+ * answers on its private IPv4 and on its global IPv6; switching on every pong
+ * made the WireGuard endpoint flip back and forth. Private IPv4 (same LAN)
+ * first, then IPv6 (no NAT, no mapping to time out), then public IPv4. */
+static int path_rank(bool v6, uint32_t ip) {
+    if (v6) return 2;
+    return is_lan_ip(ip) ? 3 : 1;
+}
+
 /* Pending DISCO probe tracking */
 typedef struct {
     uint8_t txid[DISCO_TXID_LEN];
@@ -114,6 +171,32 @@ static int disco_udp_sendto(microlink_t *ml, const uint8_t *data, size_t len,
 
     return ml_sendto(ml->disco_sock4, data, len, MSG_DONTWAIT,
                   (struct sockaddr *)&dest, sizeof(dest));
+}
+
+static inline bool disco_has_udp6(const microlink_t *ml) {
+    return ml->disco_sock6 >= 0;
+}
+
+/* IPv6 twin of disco_udp_sendto: same port, so a peer sees one endpoint */
+static int disco_udp_sendto6(microlink_t *ml, const uint8_t *data, size_t len,
+                              const uint8_t *dest_ip6, uint16_t dest_port) {
+    if (ml->disco_sock6 < 0) return -1;
+
+    struct sockaddr_in6 dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin6_family = AF_INET6;
+    dest.sin6_port = htons(dest_port);
+    memcpy(&dest.sin6_addr, dest_ip6, 16);
+
+    return ml_sendto(ml->disco_sock6, data, len, MSG_DONTWAIT,
+                  (struct sockaddr *)&dest, sizeof(dest));
+}
+
+/* Send to a direct endpoint of either family */
+static int disco_send_ep(microlink_t *ml, const uint8_t *data, size_t len,
+                         bool v6, uint32_t ip, const uint8_t *ip6, uint16_t port) {
+    return v6 ? disco_udp_sendto6(ml, data, len, ip6, port)
+              : disco_udp_sendto(ml, data, len, ip, port);
 }
 
 /* ============================================================================
@@ -181,39 +264,40 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
  * a message to the TCPIP thread and waits, which deadlocks if we're already
  * on that thread. */
 static struct udp_pcb *s_wg_output_pcb = NULL;
+/* IPv6 twin: an IPv6 PCB, source port that of disco_sock6 */
+static struct udp_pcb *s_wg_output_pcb6 = NULL;
 
-static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
+static err_t wg_udp_output_cb(const ip_addr_t *dest, uint16_t dest_port,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
-    if (!ml) return ERR_CONN;
-
-    /* Log WG packets sent via direct UDP */
-    uint32_t ip_host = ntohl(dest_ip);
-    ESP_LOGD(TAG, "WG UDP TX: %d bytes -> %d.%d.%d.%d:%d type=%d",
-             (int)len,
-             (int)((ip_host >> 24) & 0xFF), (int)((ip_host >> 16) & 0xFF),
-             (int)((ip_host >> 8) & 0xFF), (int)(ip_host & 0xFF),
-             (int)dest_port,
-             len >= 1 ? data[0] : -1);
-
-    /* Use raw PCB to send — safe from any thread context */
-    if (!s_wg_output_pcb) return ERR_CONN;
+    if (!ml || !dest) return ERR_CONN;
 
     struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
     if (!p) return ERR_MEM;
     memcpy(p->payload, data, len);
 
-    ip_addr_t dst;
-    IP_SET_TYPE_VAL(dst, IPADDR_TYPE_V4);
-    ip4_addr_set_u32(ip_2_ip4(&dst), dest_ip);  /* already network byte order */
-
     /* Keepalives, handshake retries and rekeys come here from wireguardif_periodic()
      * on the WG manager task, while the tcpip thread may be sending at the
-     * same moment: hold the core lock (a no-op when the caller already has it). */
+     * same moment: hold the core lock (a no-op when the caller already has it).
+     * dest points into the WG peer, which the manager task moves between paths
+     * under the same lock: copy it before choosing the PCB by its family. */
     bool _l = ml_lwip_lock();
-    err_t err = udp_sendto(s_wg_output_pcb, p, &dst, dest_port);
+    ip_addr_t dst = *dest;
+    struct udp_pcb *pcb = IP_IS_V6(&dst) ? s_wg_output_pcb6 : s_wg_output_pcb;
+    err_t err = ERR_CONN;
+    if (pcb) {
+        if (pcb == s_wg_output_pcb6 && ml->disco_local_port6) {
+            pcb->local_port = ml->disco_local_port6;   /* follows a rebind */
+        }
+        err = udp_sendto(pcb, p, &dst, dest_port);
+    }
     ml_lwip_unlock(_l);
     pbuf_free(p);
+
+    /* Log WG packets sent via direct UDP */
+    ESP_LOGD(TAG, "WG UDP TX: %d bytes -> %s:%d type=%d err=%d",
+             (int)len, ipaddr_ntoa(&dst), (int)dest_port,
+             len >= 1 ? data[0] : -1, err);
     return err;
 }
 
@@ -294,6 +378,15 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
              * responses from the DISCO BSD socket. udp_sendto uses local_port. */
             s_wg_output_pcb->local_port = 51820;
             s_wg_output_pcb->tos = ML_UDP_TOS;
+        }
+    }
+    /* Same for WG output to IPv6 endpoints, from disco_sock6's port. An IPv6
+     * PCB, so lwIP picks the IPv6 route and source address. */
+    if (!s_wg_output_pcb6) {
+        s_wg_output_pcb6 = udp_new_ip_type(IPADDR_TYPE_V6);
+        if (s_wg_output_pcb6) {
+            s_wg_output_pcb6->local_port = ml->disco_local_port6 ? ml->disco_local_port6 : 51820;
+            s_wg_output_pcb6->tos = ML_UDP_TOS;
         }
     }
     ml_lwip_unlock(_l);
@@ -482,6 +575,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         p->endpoints[i].ip = update->endpoints[i].ip;
         p->endpoints[i].port = update->endpoints[i].port;
         p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
+        memcpy(p->endpoints[i].ip6, update->endpoints[i].ip6, 16);
     }
 
     /* Initialize DISCO rate limiting state */
@@ -500,6 +594,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         p->has_direct_path = false;
         p->best_ip = 0;
         p->best_port = 0;
+        p->best_is_v6 = false;
+        memset(p->best_ip6, 0, sizeof(p->best_ip6));
+        p->best_pong_ms = 0;
+        p->last_reflex_ping_ms = 0;
     }
     p->wg_peer_index = -1;
 
@@ -679,6 +777,7 @@ static void process_peer_updates(microlink_t *ml) {
                             p->endpoints[i].ip = update->endpoints[i].ip;
                             p->endpoints[i].port = update->endpoints[i].port;
                             p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
+                            memcpy(p->endpoints[i].ip6, update->endpoints[i].ip6, 16);
                         }
                     }
                     if (update->derp_region > 0) {
@@ -752,25 +851,32 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
 
 static void disco_build_pong(microlink_t *ml, int peer_idx,
                                const uint8_t *txid,
-                               uint32_t src_ip, uint16_t src_port,
+                               const ml_rx_packet_t *ping,
                                uint8_t *out, size_t *out_len) {
     ml_peer_t *p = &ml->peers[peer_idx];
+    const uint16_t src_port = ping->src_port;
 
     /* Plaintext: [type(1)][version(1)][txid(12)][src_addr(18)] = 32 bytes */
-    /* src_addr: IPv6-mapped IPv4 (16 bytes) + port (2 bytes big-endian) */
+    /* src_addr: where the ping came from, 16-byte IPv6 (IPv4 as ::ffff:A.B.C.D)
+     * + port (2 bytes big-endian) */
     uint8_t plaintext[32];
     plaintext[0] = DISCO_MSG_PONG;
     plaintext[1] = 0;
     memcpy(plaintext + 2, txid, DISCO_TXID_LEN);
 
-    /* IPv6-mapped IPv4: ::ffff:A.B.C.D */
-    memset(plaintext + 14, 0, 10);
-    plaintext[24] = 0xff;
-    plaintext[25] = 0xff;
-    plaintext[26] = (src_ip >> 24) & 0xFF;
-    plaintext[27] = (src_ip >> 16) & 0xFF;
-    plaintext[28] = (src_ip >> 8) & 0xFF;
-    plaintext[29] = src_ip & 0xFF;
+    if (ping->src_is_v6) {
+        memcpy(plaintext + 14, ping->src_ip6, 16);
+    } else {
+        /* IPv6-mapped IPv4: ::ffff:A.B.C.D */
+        const uint32_t src_ip = ping->src_ip;
+        memset(plaintext + 14, 0, 10);
+        plaintext[24] = 0xff;
+        plaintext[25] = 0xff;
+        plaintext[26] = (src_ip >> 24) & 0xFF;
+        plaintext[27] = (src_ip >> 16) & 0xFF;
+        plaintext[28] = (src_ip >> 8) & 0xFF;
+        plaintext[29] = src_ip & 0xFF;
+    }
     plaintext[30] = (src_port >> 8) & 0xFF;
     plaintext[31] = src_port & 0xFF;
 
@@ -808,42 +914,46 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
     if (pkt_len == 0) return;
 
     bool direct_sent = false;
+    bool best_sent = false;
 
     /* If we have a known working direct path, send there FIRST.
      * This is critical for heartbeat pings to renew trust_until_ms.
      * A DERP pong would arrive with via_derp=true and NOT renew trust. */
-    if (p->has_direct_path && p->best_ip != 0 && p->best_port != 0) {
-        disco_udp_sendto(ml, pkt, pkt_len, p->best_ip, p->best_port);
+    if (p->has_direct_path && peer_best_valid(p)) {
+        disco_send_ep(ml, pkt, pkt_len, p->best_is_v6, p->best_ip, p->best_ip6, p->best_port);
         direct_sent = true;
+        best_sent = true;
     }
 
-    /* Also try direct UDP to all known endpoints from MapResponse */
+    /* Also try direct UDP to all known endpoints from MapResponse, IPv4 on
+     * disco_sock4 and IPv6 on disco_sock6 */
     {
         bool has_udp = disco_has_udp_path(ml);
-        if (has_udp) {
-            for (int i = 0; i < p->endpoint_count; i++) {
-                if (!p->endpoints[i].is_ipv6 && p->endpoints[i].ip != 0) {
-                    /* Skip if same as best_ip (already sent) */
-                    if (p->endpoints[i].ip == p->best_ip &&
-                        p->endpoints[i].port == p->best_port) continue;
-                    int ret = disco_udp_sendto(ml, pkt, pkt_len, p->endpoints[i].ip, p->endpoints[i].port);
-                    if (!direct_sent) {  /* Log only first direct send per peer */
-                        ESP_LOGD(TAG, "  direct probe -> %d.%d.%d.%d:%d (%d eps, ret=%d)",
-                                 (int)((p->endpoints[i].ip >> 24) & 0xFF),
-                                 (int)((p->endpoints[i].ip >> 16) & 0xFF),
-                                 (int)((p->endpoints[i].ip >> 8) & 0xFF),
-                                 (int)(p->endpoints[i].ip & 0xFF),
-                                 (int)p->endpoints[i].port,
-                                 p->endpoint_count, ret);
-                    }
-                    direct_sent = true;
-                }
+        bool has_udp6 = disco_has_udp6(ml);
+        for (int i = 0; i < p->endpoint_count; i++) {
+            const bool v6 = p->endpoints[i].is_ipv6;
+            if (v6 ? !has_udp6 : (!has_udp || p->endpoints[i].ip == 0)) continue;
+            /* Skip the best path if it was just sent to. Only then: after the
+             * direct path expires best_ip still holds it, and skipping it there
+             * left the endpoint most likely to work again without a probe. */
+            if (best_sent && peer_best_is(p, v6, p->endpoints[i].ip, p->endpoints[i].ip6,
+                                          p->endpoints[i].port)) continue;
+            int ret = disco_send_ep(ml, pkt, pkt_len, v6, p->endpoints[i].ip,
+                                    p->endpoints[i].ip6, p->endpoints[i].port);
+            if (!direct_sent) {  /* Log only first direct send per peer */
+                char eb[64];
+                ESP_LOGD(TAG, "  direct probe -> %s (%d eps, ret=%d)",
+                         ep_fmt(v6, p->endpoints[i].ip, p->endpoints[i].ip6,
+                                p->endpoints[i].port, eb, sizeof(eb)),
+                         p->endpoint_count, ret);
             }
+            direct_sent = true;
         }
-        if (!has_udp) {
-            ESP_LOGW(TAG, "  no UDP path for %s (sock4=%d)", p->hostname, ml->disco_sock4);
+        if (!has_udp && !has_udp6) {
+            ESP_LOGW(TAG, "  no UDP path for %s (sock4=%d sock6=%d)", p->hostname,
+                     ml->disco_sock4, ml->disco_sock6);
         } else if (!direct_sent && p->endpoint_count > 0) {
-            ESP_LOGW(TAG, "  %s: %d eps but none usable (all IPv6?)", p->hostname, p->endpoint_count);
+            ESP_LOGW(TAG, "  %s: %d eps but none usable", p->hostname, p->endpoint_count);
         }
     }
 
@@ -854,11 +964,9 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
         ml_derp_queue_send(ml, p->public_key, pkt, pkt_len);
         ESP_LOGD(TAG, "DISCO PING -> %s via DERP", p->hostname);
     } else {
-        ESP_LOGD(TAG, "DISCO PING -> %s via direct %d.%d.%d.%d:%d",
-                 p->hostname,
-                 (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
-                 (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
-                 (int)p->best_port);
+        char eb[64];
+        ESP_LOGD(TAG, "DISCO PING -> %s via direct %s", p->hostname,
+                 ep_fmt(p->best_is_v6, p->best_ip, p->best_ip6, p->best_port, eb, sizeof(eb)));
     }
 
     p->last_ping_sent_ms = now;
@@ -887,8 +995,7 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
     /* Build PONG */
     uint8_t pong[256];
     size_t pong_len = 0;
-    disco_build_pong(ml, peer_idx, txid, pkt->src_ip, pkt->src_port,
-                     pong, &pong_len);
+    disco_build_pong(ml, peer_idx, txid, pkt, pong, &pong_len);
 
     if (pong_len == 0) return;
 
@@ -899,9 +1006,10 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
 
     bool direct_sent = false;
 
-    /* 1. Direct reply to PING source (if it was direct UDP) */
-    if (!pkt->via_derp && pkt->src_ip != 0 && pkt->src_port != 0) {
-        disco_udp_sendto(ml, pong, pong_len, pkt->src_ip, pkt->src_port);
+    /* 1. Direct reply to PING source (if it was direct UDP, IPv4 or IPv6) */
+    if (pkt_src_valid(pkt)) {
+        disco_send_ep(ml, pong, pong_len, pkt->src_is_v6, pkt->src_ip, pkt->src_ip6,
+                      pkt->src_port);
         direct_sent = true;
     }
 
@@ -911,7 +1019,7 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
             if (p->endpoints[i].is_ipv6 || p->endpoints[i].ip == 0) continue;
             if (!is_lan_ip(p->endpoints[i].ip)) continue;
             /* Skip if this is the same as the ping source (already sent) */
-            if (p->endpoints[i].ip == pkt->src_ip &&
+            if (!pkt->src_is_v6 && p->endpoints[i].ip == pkt->src_ip &&
                 p->endpoints[i].port == pkt->src_port) continue;
 
             disco_udp_sendto(ml, pong, pong_len, p->endpoints[i].ip, p->endpoints[i].port);
@@ -936,6 +1044,36 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
 
     ESP_LOGD(TAG, "PONG sent to %s (direct=%s, DERP=yes)",
              p->hostname, direct_sent ? "yes" : "no");
+
+    /* 4. Ping back to where a direct ping came from, if that is not already our
+     * path (tailscaled does the same: a ping's source becomes a candidate).
+     * The source can be an address the peer never advertised: macOS sends from
+     * its current IPv6 temporary address while the endpoints it published may
+     * name an older one, and a NAT may map the peer through a port it did not
+     * list. Our pings only go to advertised endpoints, so without this the
+     * path that just proved it works inbound never became ours. Only when it
+     * would win over the current path (path_rank), once a second at most. */
+    if (pkt_src_valid(pkt) && !ml_at_socket_is_ready()) {
+        uint64_t now = ml_get_time_ms();
+        bool better = !p->has_direct_path ||
+                      path_rank(pkt->src_is_v6, pkt->src_ip) >
+                      path_rank(p->best_is_v6, p->best_ip);
+        if (better && now - p->last_reflex_ping_ms >= 1000) {
+            p->last_reflex_ping_ms = now;
+            uint8_t ping_pkt[256];
+            size_t ping_len = 0;
+            disco_build_ping(ml, peer_idx, ping_pkt, &ping_len);
+            if (ping_len > 0) {
+                int ret = disco_send_ep(ml, ping_pkt, ping_len, pkt->src_is_v6, pkt->src_ip,
+                                        pkt->src_ip6, pkt->src_port);
+                char eb[64];
+                ESP_LOGI(TAG, "DISCO ping back to %s at %s (it pinged us from there, ret=%d)",
+                         p->hostname,
+                         ep_fmt(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, pkt->src_port,
+                                eb, sizeof(eb)), ret);
+            }
+        }
+    }
 }
 
 static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
@@ -967,10 +1105,36 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
 
         p->last_pong_recv_ms = now;
 
-        /* If direct reply, update best path */
-        if (!pkt->via_derp && pkt->src_ip != 0) {
-            p->best_ip = pkt->src_ip;
+        /* If direct reply, update best path. Keep a working path rather than
+         * flip between two that both answer (see path_rank): take this one if
+         * there is no direct path, if it is the current one, if it is a better
+         * kind, or if the current one has not answered for two heartbeats. */
+        bool take = false;
+        if (pkt_src_valid(pkt)) {
+            const bool same = p->has_direct_path &&
+                peer_best_is(p, pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, pkt->src_port);
+            take = !p->has_direct_path || same ||
+                   path_rank(pkt->src_is_v6, pkt->src_ip) > path_rank(p->best_is_v6, p->best_ip) ||
+                   now - p->best_pong_ms > 2ULL * ml->t_disco_heartbeat_ms;
+            if (!take) {
+                char eb[64];
+                ESP_LOGD(TAG, "DISCO PONG from %s via %s: keeping current path", p->hostname,
+                         ep_fmt(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, pkt->src_port,
+                                eb, sizeof(eb)));
+            }
+        }
+        if (take) {
+            char eb[64];
+            ep_fmt(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, pkt->src_port, eb, sizeof(eb));
+            if (!p->has_direct_path) {
+                ESP_LOGI(TAG, "Direct path to %s: %s (RTT %llu ms)", p->hostname, eb,
+                         (unsigned long long)rtt_ms);
+            }
+            p->best_is_v6 = pkt->src_is_v6;
+            p->best_ip = pkt->src_is_v6 ? 0 : pkt->src_ip;
+            if (pkt->src_is_v6) memcpy(p->best_ip6, pkt->src_ip6, 16);
             p->best_port = pkt->src_port;
+            p->best_pong_ms = now;
             p->has_direct_path = true;
             p->trust_until_ms = now + ML_DISCO_TRUST_DURATION_MS;
 
@@ -981,8 +1145,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
             if (ml->wg_netif && p->wg_peer_index >= 0) {
                 struct netif *netif = (struct netif *)ml->wg_netif;
                 ip_addr_t ep_ip;
-                IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(pkt->src_ip));
+                ep_to_ipaddr(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, &ep_ip);
                 wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
                                              &ep_ip, pkt->src_port);
 
@@ -993,22 +1156,14 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                 err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index,
                                                        &cur_ip, &cur_port);
                 if (is_up == ERR_OK) {
-                    /* Check if endpoint actually changed */
-                    uint32_t cur_ip_u32 = ip4_addr_get_u32(ip_2_ip4(&cur_ip));
-                    uint32_t new_ip_u32 = htonl(pkt->src_ip);
-                    if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
+                    /* Check if endpoint actually changed (also across families) */
+                    if (!ip_addr_eq(&cur_ip, &ep_ip) || cur_port != pkt->src_port) {
                         /* The session works on any path: move it, no new handshake */
                         { bool _wl = ml_lwip_lock(); wireguardif_set_path(netif, (u8_t)p->wg_peer_index, &ep_ip, pkt->src_port); ml_lwip_unlock(_wl); }
-                        ESP_LOGI(TAG, "WG endpoint SWITCHED to direct: %d.%d.%d.%d:%d for %s",
-                                 (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                                 (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                                 (int)pkt->src_port, p->hostname);
+                        ESP_LOGI(TAG, "WG endpoint SWITCHED to direct: %s for %s", eb, p->hostname);
                     }
                 } else {
-                    ESP_LOGI(TAG, "WG endpoint stored (no session): %d.%d.%d.%d:%d for %s",
-                             (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                             (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                             (int)pkt->src_port, p->hostname);
+                    ESP_LOGI(TAG, "WG endpoint stored (no session): %s for %s", eb, p->hostname);
                     /* First direct path discovery — send a one-shot handshake
                      * via direct UDP. Do NOT use wireguardif_connect() which
                      * sets peer->active=true and causes infinite handshake
@@ -1040,7 +1195,14 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
             }
         }
 
-        pending_probes[i].active = false;
+        /* Free the slot once a direct pong set the path. A DERP pong, or one
+         * from a path kept out above, leaves it for another answer to the same
+         * ping: one ping goes to every endpoint and to DERP, and when the first
+         * answer consumed it, a DERP pong that beat the direct one hid the
+         * direct path, and a lower-ranked path's pong hid the best path's
+         * (which then stopped renewing trust). Unanswered slots expire after
+         * ML_DISCO_PING_TIMEOUT_MS as before. */
+        if (take) pending_probes[i].active = false;
         matched = true;
         break;
     }
@@ -1071,6 +1233,17 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
 
     /* Extract sender's disco public key */
     const uint8_t *sender_disco_key = pkt->data + 6;
+
+    /* Only peers' messages are handled below, so do not pay for the X25519
+     * in nacl_box_open on anyone else's (tailscaled drops unknown disco keys
+     * before any crypto too). The IPv6 socket is reachable from the whole
+     * internet wherever the router does not filter inbound IPv6. */
+    if (find_peer_by_disco_key(ml, sender_disco_key) < 0) {
+        ESP_LOGD(TAG, "DISCO from unknown disco key %02x%02x%02x%02x, dropped",
+                 sender_disco_key[0], sender_disco_key[1], sender_disco_key[2],
+                 sender_disco_key[3]);
+        return;
+    }
 
     /* Extract nonce */
     const uint8_t *nonce = pkt->data + 38;
@@ -1129,8 +1302,13 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
                 disco_send_call_me_maybe(ml, peer_idx);
             }
 
-            /* Probe each endpoint with a DISCO ping.
+            /* Probe each endpoint with a DISCO ping: IPv4-mapped entries on
+             * disco_sock4, global IPv6 ones on disco_sock6. One ping (one probe
+             * slot) for all of them, like disco_send_ping_to_peer: a slot per
+             * entry let one CallMeMaybe from a phone fill half the table.
              * Skip on cellular: direct UDP impossible, saves TX queue capacity. */
+            uint8_t ping_pkt[256];
+            size_t ping_len = 0;
             for (int i = 0; !ml_at_socket_is_ready() && i < ep_count && i < ML_MAX_ENDPOINTS; i++) {
                 const uint8_t *entry = ep_data + (i * 18);
                 uint16_t port = (entry[16] << 8) | entry[17];
@@ -1149,28 +1327,25 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
                          entry[8], entry[9], entry[10], entry[11],
                          entry[12], entry[13], entry[14], entry[15]);
 
-                if (!is_v4_mapped || port == 0) continue;
+                if (port == 0) continue;
+                const bool v6 = !is_v4_mapped;
+                if (v6 ? (!ml_ip6_is_global(entry) || !disco_has_udp6(ml))
+                       : !disco_has_udp_path(ml)) {
+                    continue;
+                }
 
-                uint32_t ip = ((uint32_t)entry[12] << 24) |
-                              ((uint32_t)entry[13] << 16) |
-                              ((uint32_t)entry[14] << 8) |
-                              (uint32_t)entry[15];
+                uint32_t ip = v6 ? 0 : (((uint32_t)entry[12] << 24) |
+                                        ((uint32_t)entry[13] << 16) |
+                                        ((uint32_t)entry[14] << 8) |
+                                        (uint32_t)entry[15]);
 
                 /* Send DISCO ping to this endpoint */
-                if (disco_has_udp_path(ml)) {
-                    uint8_t ping_pkt[256];
-                    size_t ping_len = 0;
-                    disco_build_ping(ml, peer_idx, ping_pkt, &ping_len);
-
-                    if (ping_len > 0) {
-                        int ret = disco_udp_sendto(ml, ping_pkt, ping_len, ip, port);
-                        ESP_LOGD(TAG, "CMM probe -> %d.%d.%d.%d:%d (%d bytes, ret=%d)",
-                                 (int)((ip >> 24) & 0xFF), (int)((ip >> 16) & 0xFF),
-                                 (int)((ip >> 8) & 0xFF), (int)(ip & 0xFF),
-                                 (int)port, (int)ping_len, ret);
-                    }
-                } else {
-                    ESP_LOGW(TAG, "CMM probe skipped: no UDP path (sock4=%d)", ml->disco_sock4);
+                if (ping_len == 0) disco_build_ping(ml, peer_idx, ping_pkt, &ping_len);
+                if (ping_len > 0) {
+                    int ret = disco_send_ep(ml, ping_pkt, ping_len, v6, ip, entry, port);
+                    char eb[64];
+                    ESP_LOGD(TAG, "CMM probe -> %s (%d bytes, ret=%d)",
+                             ep_fmt(v6, ip, entry, port, eb, sizeof(eb)), (int)ping_len, ret);
                 }
             }
 
@@ -1221,13 +1396,13 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     pbuf_take(p, pkt->data, pkt->len);
     free(pkt->data);  /* Original data no longer needed — pbuf has its own copy */
 
-    /* Build source address */
+    /* Build source address (wireguard-lwip roams the peer to it once the
+     * packet authenticates, IPv4 or IPv6 alike) */
     ip_addr_t addr;
     if (pkt->via_derp) {
         ip_addr_set_any(false, &addr);
     } else {
-        IP_SET_TYPE_VAL(addr, IPADDR_TYPE_V4);
-        ip4_addr_set_u32(ip_2_ip4(&addr), htonl(pkt->src_ip));
+        ep_to_ipaddr(pkt->src_is_v6, pkt->src_ip, pkt->src_ip6, &addr);
     }
 
     /* Call WG RX handler — pbuf is PBUF_RAM so data survives async delivery.
@@ -1266,6 +1441,27 @@ int ml_local_ipv4s(uint32_t *out, int max)
     return n;
 }
 
+int ml_local_ipv6s(uint8_t (*out)[16], int max)
+{
+    int n = 0;
+    esp_netif_t *it = NULL;
+    while (n < max && (it = esp_netif_next_unsafe(it)) != NULL) {
+        if (!esp_netif_is_netif_up(it)) continue;
+        esp_ip6_addr_t a[CONFIG_LWIP_IPV6_NUM_ADDRESSES];
+        /* Preferred only: not while duplicate detection still runs, nor once
+         * deprecated (the prefix is going away) */
+        int c = esp_netif_get_all_preferred_ip6(it, a);
+        for (int i = 0; i < c && n < max; i++) {
+            const uint8_t *b = (const uint8_t *)a[i].addr;   /* network byte order */
+            if (!ml_ip6_is_global(b)) continue;
+            bool dup = false;
+            for (int k = 0; k < n && !dup; k++) dup = memcmp(out[k], b, 16) == 0;
+            if (!dup) memcpy(out[n++], b, 16);
+        }
+    }
+    return n;
+}
+
 static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     ml_peer_t *p = &ml->peers[peer_idx];
 
@@ -1277,8 +1473,9 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     }
     p->last_cmm_ms = now_ms;
 
-    /* Build plaintext: [type(1)][version(1)][endpoints(N * 18)] */
-    uint8_t plaintext[2 + 4 * 18];  /* Up to 4 endpoints */
+    /* Build plaintext: [type(1)][version(1)][endpoints(N * 18)]
+     * Up to 2 LAN IPv4 + 1 STUN IPv4 + 5 global IPv6 */
+    uint8_t plaintext[2 + 8 * 18];
     int pt_len = 0;
     int ep_count = 0;
 
@@ -1307,7 +1504,7 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
                 plaintext[pt_len++] = local_port & 0xFF;
                 ep_count++;
 
-                ESP_LOGI(TAG, "CMM endpoint: LAN %lu.%lu.%lu.%lu:%u",
+                ESP_LOGD(TAG, "CMM endpoint: LAN %lu.%lu.%lu.%lu:%u",
                          (unsigned long)((local_ip >> 24) & 0xFF),
                          (unsigned long)((local_ip >> 16) & 0xFF),
                          (unsigned long)((local_ip >> 8) & 0xFF),
@@ -1332,11 +1529,30 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
         plaintext[pt_len++] = pub_port & 0xFF;
         ep_count++;
 
-        ESP_LOGI(TAG, "CMM endpoint: STUN %lu.%lu.%lu.%lu:%u",
+        ESP_LOGD(TAG, "CMM endpoint: STUN %lu.%lu.%lu.%lu:%u",
                  (unsigned long)((pub_ip >> 24) & 0xFF),
                  (unsigned long)((pub_ip >> 16) & 0xFF),
                  (unsigned long)((pub_ip >> 8) & 0xFF),
                  (unsigned long)(pub_ip & 0xFF), pub_port);
+    }
+
+    /* 3. Global IPv6 of our interfaces, on disco_sock6's port. No NAT in front
+     * of them, so this is where a peer on another network can reach us
+     * directly when the IPv4 NATs on both ends are symmetric. */
+    int ep6_count = 0;
+    if (ml->disco_local_port6 != 0) {
+        uint8_t v6s[5][16];
+        int n6 = ml_local_ipv6s(v6s, 5);
+        for (int k = 0; k < n6 && ep_count < 8; k++) {
+            memcpy(plaintext + pt_len, v6s[k], 16); pt_len += 16;
+            plaintext[pt_len++] = (ml->disco_local_port6 >> 8) & 0xFF;
+            plaintext[pt_len++] = ml->disco_local_port6 & 0xFF;
+            ep_count++;
+            ep6_count++;
+            char eb[64];
+            ESP_LOGD(TAG, "CMM endpoint: IPv6 %s",
+                     ep_fmt(true, 0, v6s[k], ml->disco_local_port6, eb, sizeof(eb)));
+        }
     }
 
     if (ep_count == 0) {
@@ -1364,7 +1580,11 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     /* Send via DERP */
     esp_err_t err = ml_derp_queue_send(ml, p->public_key, pkt, pos);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "CallMeMaybe sent to %s (%d endpoints)", p->hostname, ep_count);
+        /* One line per CallMeMaybe (the endpoints one by one are at DEBUG): a
+         * peer without a direct path prompts one every few seconds, and the
+         * board copies these lines into its in-memory log (kvm_wifi.c) */
+        ESP_LOGI(TAG, "CallMeMaybe sent to %s (%d endpoints, %d IPv6)", p->hostname,
+                 ep_count, ep6_count);
     } else {
         ESP_LOGW(TAG, "CallMeMaybe send failed for %s: %d", p->hostname, err);
     }
@@ -1419,18 +1639,15 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
      * connect_ip → ip and starts a second handshake to the direct endpoint.
      * best_ip outlives the trust window, so without has_direct_path this would
      * put an expired endpoint back as the data path. */
-    if (p->has_direct_path && p->best_ip != 0 && p->best_port != 0) {
+    if (p->has_direct_path && peer_best_valid(p)) {
         ip_addr_t ep_ip;
-        IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
-        ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->best_ip));
+        ep_to_ipaddr(p->best_is_v6, p->best_ip, p->best_ip6, &ep_ip);
         wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
                                      &ep_ip, p->best_port);
         { bool _wl = ml_lwip_lock(); wireguardif_connect(netif, (u8_t)p->wg_peer_index); ml_lwip_unlock(_wl); }
-        ESP_LOGI(TAG, "WG handshake triggered (direct) to %s at %d.%d.%d.%d:%d",
-                 p->hostname,
-                 (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
-                 (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
-                 (int)p->best_port);
+        char eb[64];
+        ESP_LOGI(TAG, "WG handshake triggered (direct) to %s at %s", p->hostname,
+                 ep_fmt(p->best_is_v6, p->best_ip, p->best_ip6, p->best_port, eb, sizeof(eb)));
     }
 
     return ESP_OK;

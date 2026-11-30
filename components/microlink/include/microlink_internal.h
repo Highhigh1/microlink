@@ -113,7 +113,11 @@ extern volatile uint32_t ml_dbg_wg_rx_drops;
 
 /* Protocol limits */
 #define ML_MAX_PEERS            CONFIG_ML_MAX_PEERS
-#define ML_MAX_ENDPOINTS        8
+/* 8 -> 16 (B-Box Lite, 2026-11-29): with IPv6 endpoints parsed too, a phone or
+ * laptop on a mobile network advertises 8-20 (several IPv6 addresses, the
+ * same NAT seen through several ports); at 8 its IPv6 entries were the ones
+ * cut off. */
+#define ML_MAX_ENDPOINTS        16
 #define ML_MAX_PACKET_SIZE      1500
 #define ML_DERP_MAX_FRAME       (ML_MAX_PACKET_SIZE + 64)
 
@@ -173,6 +177,18 @@ extern volatile uint32_t ml_dbg_wg_rx_drops;
  * A board on two networks is reachable on both; only the default one used
  * to be advertised. Returns how many were written. */
 int ml_local_ipv4s(uint32_t *out, int max);
+
+/* Global unicast IPv6 (2000::/3, preferred state) of every interface that is
+ * up, network byte order. Without NAT these are the addresses peers reach us
+ * at, so they are advertised with disco_sock6's port. Returns how many. */
+int ml_local_ipv6s(uint8_t (*out)[16], int max);
+
+/* An IPv6 address worth sending to directly: global unicast (2000::/3).
+ * Link-local needs a zone we do not track, and ULA / v4-mapped / other
+ * special ranges never lead to a peer on another network. */
+static inline bool ml_ip6_is_global(const uint8_t *a) {
+    return (a[0] & 0xe0) == 0x20;
+}
 
 /* ============================================================================
  * Zero-Copy WG Types (Kconfig: CONFIG_ML_ZERO_COPY_WG)
@@ -258,10 +274,17 @@ typedef struct {
 typedef struct {
     uint8_t *data;              /* Heap-allocated packet data */
     size_t len;                 /* Packet length */
-    uint32_t src_ip;            /* Source IP (for UDP packets) */
+    uint32_t src_ip;            /* Source IPv4, host order (direct UDP over IPv4) */
     uint16_t src_port;          /* Source port (for UDP packets) */
-    uint8_t src_pubkey[32];     /* Source peer key (for DERP packets) */
+    /* A packet comes either via DERP (key known, no address) or direct (address,
+     * no key), so the two share storage: the queue slot stays 48 bytes, and
+     * wg_rx_queue's 64 slots live in internal RAM. */
+    union {
+        uint8_t src_pubkey[32]; /* Source peer key (via_derp) */
+        uint8_t src_ip6[16];    /* Source IPv6 (direct UDP over IPv6, src_is_v6) */
+    };
     bool via_derp;              /* true if received via DERP, false if direct UDP */
+    bool src_is_v6;             /* direct packet that arrived on disco_sock6 */
 } ml_rx_packet_t;
 
 /* Coordination command */
@@ -284,11 +307,12 @@ typedef struct {
     uint8_t disco_key[32];
     char hostname[64];
     uint16_t derp_region;
-    /* Endpoints */
+    /* Endpoints: ip (IPv4, host order) or ip6 (IPv6, network order) by is_ipv6 */
     struct {
         uint32_t ip;
         uint16_t port;
         bool is_ipv6;
+        uint8_t ip6[16];
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
 } ml_peer_update_t;
@@ -305,11 +329,12 @@ typedef struct {
     char hostname[64];
     bool active;
 
-    /* Endpoints */
+    /* Endpoints: ip (IPv4, host order) or ip6 (IPv6, network order) by is_ipv6 */
     struct {
         uint32_t ip;
         uint16_t port;
         bool is_ipv6;
+        uint8_t ip6[16];
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
     uint16_t derp_region;
@@ -322,10 +347,14 @@ typedef struct {
     uint64_t last_upgrade_ms;       /* Last path upgrade attempt */
     uint64_t last_cmm_ms;           /* Last CallMeMaybe we sent */
 
-    /* Best direct path */
+    /* Best direct path: best_ip (IPv4, host order) or best_ip6 by best_is_v6 */
     uint32_t best_ip;
     uint16_t best_port;
     bool has_direct_path;
+    bool best_is_v6;
+    uint8_t best_ip6[16];
+    uint64_t best_pong_ms;          /* Last direct pong from the best path itself */
+    uint64_t last_reflex_ping_ms;   /* Last ping back to where a direct ping came from */
 
     /* WireGuard peer index in wireguard-lwip */
     int wg_peer_index;
@@ -450,9 +479,10 @@ struct microlink_s {
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
-    int disco_sock6;                    /* IPv6 UDP socket (-1 if unavailable) */
+    int disco_sock6;                    /* IPv6 twin of disco_sock4, IPV6_V6ONLY (-1 if unavailable) */
     int stun_sock;                      /* UDP socket for STUN */
     uint16_t disco_local_port;          /* Bound port for disco_sock4 */
+    uint16_t disco_local_port6;         /* Bound port for disco_sock6 (0 = none) */
 
     /* Coordination socket (owned exclusively by coord task) */
     int coord_sock;
