@@ -260,15 +260,18 @@ esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port)
 
     /* Use the appropriate socket for the address family.
      * IPv4: prefer disco_sock4 so NAT mapping matches DISCO socket.
-     * IPv6: use dedicated stun_sock6 (no IPv6 DISCO socket). */
+     * IPv6: likewise disco_sock6, else the dedicated stun_sock6. */
     int sock;
     uint8_t *txid;
     if (res->ai_family == AF_INET6) {
-        if (ensure_stun_socket6(ml) != ESP_OK) {
+        if (ml->disco_sock6 >= 0) {
+            sock = ml->disco_sock6;
+        } else if (ensure_stun_socket6(ml) == ESP_OK) {
+            sock = ml->stun_sock6;
+        } else {
             ml_freeaddrinfo(res);
             return ESP_FAIL;
         }
-        sock = ml->stun_sock6;
         txid = txid_v6;
     } else {
         /* Use disco_sock4 for IPv4 STUN to match NAT mapping */
@@ -607,7 +610,13 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
     static const uint8_t zero16[16] = {0};
     if (memcmp(server_ip6, zero16, 16) == 0) return ESP_ERR_INVALID_ARG;
 
-    if (ensure_stun_socket6(ml) != ESP_OK) return ESP_FAIL;
+    /* From disco_sock6 when there is one, so the mapping STUN reports is the
+     * one peers' DISCO reaches (as disco_sock4 does for IPv4) */
+    int sock = ml->disco_sock6;
+    if (sock < 0) {
+        if (ensure_stun_socket6(ml) != ESP_OK) return ESP_FAIL;
+        sock = ml->stun_sock6;
+    }
 
     struct sockaddr_in6 dest = {
         .sin6_family = AF_INET6,
@@ -620,7 +629,7 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
     size_t req_len = build_stun_request(request, txid_v6);
     txid_v6_valid = true;
 
-    int n = ml_sendto(ml->stun_sock6, request, req_len, 0,
+    int n = ml_sendto(sock, request, req_len, 0,
                    (struct sockaddr *)&dest, sizeof(dest));
     if (n < 0) {
         /* ENETUNREACH/ENOTSUP expected on IPv4-only networks */

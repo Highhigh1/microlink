@@ -79,12 +79,12 @@
 typedef err_t (*wireguard_derp_output_fn)(const uint8_t *peer_public_key, const uint8_t *data, size_t len, void *ctx);
 
 // Callback for sending WireGuard packets via external UDP socket (magicsock mode)
-// dest_ip: destination IP in network byte order
+// dest: destination address, IPv4 or IPv6 (the peer's direct endpoint)
 // dest_port: destination port in host byte order
 // data: WireGuard packet to send
 // len: length of data
 // Returns: ERR_OK on success, error code on failure
-typedef err_t (*wireguard_udp_output_fn)(uint32_t dest_ip, uint16_t dest_port, const uint8_t *data, size_t len, void *ctx);
+typedef err_t (*wireguard_udp_output_fn)(const ip_addr_t *dest, uint16_t dest_port, const uint8_t *data, size_t len, void *ctx);
 
 struct wireguard_keypair {
 	bool valid;

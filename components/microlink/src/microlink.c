@@ -123,6 +123,63 @@ static void *cjson_psram_malloc(size_t size) {
 }
 
 /* ============================================================================
+ * IPv6 DISCO/magicsock socket
+ *
+ * The IPv6 twin of disco_sock4 (tailscaled's pconn6): DISCO and direct
+ * WireGuard to and from peers' IPv6 endpoints. A phone hotspot or mobile
+ * network usually puts IPv4 behind a symmetric carrier NAT, where no IPv4 hole
+ * can be punched, while both ends hold a global IPv6 address (SLAAC) with no
+ * NAT at all: over IPv6 the direct path works where IPv4 only had DERP.
+ *
+ * Same port as disco_sock4 where possible. IPV6_V6ONLY is what lets the two
+ * share it: lwIP refuses to bind a dual-stack (any-type) PCB to a port an
+ * IPv4 PCB already holds, and IPv4 keeps arriving on disco_sock4 exactly as
+ * before. Published to ml->disco_sock6 only once fully set up, because the
+ * net_io task polls that field.
+ * ========================================================================== */
+
+static void open_disco_sock6(microlink_t *ml) {
+    ml->disco_local_port6 = 0;
+    if (ml_at_socket_is_ready()) return;   /* cellular AT bridge: TCP only, no direct UDP */
+
+    int s = ml_socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) {
+        ESP_LOGW(TAG, "IPv6 DISCO socket unavailable (errno=%d): direct paths IPv4 only", errno);
+        return;
+    }
+    int one = 1;
+    if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) < 0) {
+        ESP_LOGW(TAG, "IPv6 DISCO: IPV6_V6ONLY failed (errno=%d)", errno);
+    }
+
+    struct sockaddr_in6 bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));   /* sin6_addr = :: */
+    bind_addr.sin6_family = AF_INET6;
+    bind_addr.sin6_port = htons(ml->disco_local_port ? ml->disco_local_port : 51820);
+    if (ml_bind(s, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+        ESP_LOGW(TAG, "IPv6 DISCO: bind port %u failed (errno=%d), trying ephemeral",
+                 ntohs(bind_addr.sin6_port), errno);
+        bind_addr.sin6_port = 0;
+        if (ml_bind(s, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            ESP_LOGW(TAG, "IPv6 DISCO: bind failed (errno=%d): direct paths IPv4 only", errno);
+            ml_close_sock(s);
+            return;
+        }
+    }
+
+    int flags = ml_fcntl(s, F_GETFL, 0);
+    ml_fcntl(s, F_SETFL, flags | O_NONBLOCK);
+
+    struct sockaddr_in6 local_addr;
+    socklen_t addr_len = sizeof(local_addr);
+    memset(&local_addr, 0, sizeof(local_addr));
+    getsockname(s, (struct sockaddr *)&local_addr, &addr_len);
+    ml->disco_local_port6 = ntohs(local_addr.sin6_port);
+    ml->disco_sock6 = s;
+    ESP_LOGI(TAG, "DISCO/magicsock IPv6 UDP socket bound to port %d", ml->disco_local_port6);
+}
+
+/* ============================================================================
  * Factory Reset
  * ========================================================================== */
 
@@ -376,6 +433,9 @@ bsd_socket_fallback:
 skip_bsd_socket:
     ;
 #endif
+    /* After disco_sock4 so it can take the same port (also in zero-copy mode,
+     * which covers IPv4 only) */
+    open_disco_sock6(ml);
 
     /* Create tasks */
     BaseType_t ret;
@@ -436,11 +496,13 @@ esp_err_t microlink_rebind(microlink_t *ml) {
      * Closing a socket while another thread has it in select() deadlocks
      * on lwIP's global socket lock. */
     int old_disco = ml->disco_sock4;
+    int old_disco6 = ml->disco_sock6;
     int old_stun = ml->stun_sock;
     int old_stun6 = ml->stun_sock6;
 
     /* Invalidate — net_io_task will skip these on next iteration */
     ml->disco_sock4 = -1;
+    ml->disco_sock6 = -1;
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
 
@@ -449,6 +511,7 @@ esp_err_t microlink_rebind(microlink_t *ml) {
 
     /* Now safe to close the old FDs */
     if (old_disco >= 0) ml_close_sock(old_disco);
+    if (old_disco6 >= 0) ml_close_sock(old_disco6);
     if (old_stun >= 0) ml_close_sock(old_stun);
     if (old_stun6 >= 0) ml_close_sock(old_stun6);
     ESP_LOGI(TAG, "Rebind: closed DISCO + STUN sockets");
@@ -508,6 +571,8 @@ esp_err_t microlink_rebind(microlink_t *ml) {
 #ifdef CONFIG_ML_ZERO_COPY_WG
 rebind_wg_update:
 #endif
+    open_disco_sock6(ml);
+
     /* Step 6: Update WG output mode for new transport */
     ml_wg_mgr_update_transport(ml);
 
@@ -545,6 +610,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
 
     /* Close sockets */
     if (ml->disco_sock4 >= 0) { ml_close_sock(ml->disco_sock4); ml->disco_sock4 = -1; }
+    if (ml->disco_sock6 >= 0) { ml_close_sock(ml->disco_sock6); ml->disco_sock6 = -1; }
     if (ml->stun_sock >= 0) { ml_close_sock(ml->stun_sock); ml->stun_sock = -1; }
     if (ml->stun_sock6 >= 0) { ml_close_sock(ml->stun_sock6); ml->stun_sock6 = -1; }
 

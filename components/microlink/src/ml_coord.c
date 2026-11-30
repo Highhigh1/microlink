@@ -1201,6 +1201,43 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
  * State: FETCH_PEERS - Send MapRequest, parse MapResponse
  * ========================================================================== */
 
+/* One entry of a peer's "Endpoints": "a.b.c.d:port" or "[v6]:port". IPv6 is
+ * kept only when global unicast (ml_ip6_is_global): link-local needs a zone,
+ * ULA never reaches another network. IPv6 entries used to be dropped here
+ * outright, which left a peer whose IPv4 sits behind a symmetric NAT (phone
+ * hotspot, mobile network) with DERP as its only path. false = skip it. */
+static bool parse_endpoint_str(const char *s, uint32_t *ip, uint8_t ip6[16],
+                               uint16_t *port, bool *is_ipv6) {
+    if (s[0] != '[') {
+        unsigned a, b, c, d, p;
+        if (sscanf(s, "%u.%u.%u.%u:%u", &a, &b, &c, &d, &p) != 5 ||
+            a > 255 || b > 255 || c > 255 || d > 255 || p == 0 || p > 65535) {
+            return false;
+        }
+        *ip = (a << 24) | (b << 16) | (c << 8) | d;
+        memset(ip6, 0, 16);
+        *port = (uint16_t)p;
+        *is_ipv6 = false;
+        return true;
+    }
+    const char *close = strchr(s, ']');
+    if (!close || close[1] != ':') return false;
+    size_t alen = (size_t)(close - s - 1);
+    char a6[INET6_ADDRSTRLEN];
+    if (alen == 0 || alen >= sizeof(a6)) return false;
+    memcpy(a6, s + 1, alen);
+    a6[alen] = '\0';
+    if (strchr(a6, '%')) return false;          /* zoned: link-local, not global */
+    char *end = NULL;
+    unsigned long p = strtoul(close + 2, &end, 10);
+    if (end == close + 2 || *end != '\0' || p == 0 || p > 65535) return false;
+    if (inet_pton(AF_INET6, a6, ip6) != 1 || !ml_ip6_is_global(ip6)) return false;
+    *ip = 0;
+    *port = (uint16_t)p;
+    *is_ipv6 = true;
+    return true;
+}
+
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
@@ -1288,21 +1325,19 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         /* Endpoints */
         cJSON *endpoints = cJSON_GetObjectItem(peer, "Endpoints");
+        int ep6_count = 0;
         if (endpoints) {
             int ep_count = 0;
             cJSON *ep;
             cJSON_ArrayForEach(ep, endpoints) {
                 if (ep_count >= ML_MAX_ENDPOINTS) break;
-                if (ep->valuestring) {
-                    unsigned ea, eb, ec, ed, eport;
-                    if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
-                               &ea, &eb, &ec, &ed, &eport) == 5) {
-                        update->endpoints[ep_count].ip =
-                            (ea << 24) | (eb << 16) | (ec << 8) | ed;
-                        update->endpoints[ep_count].port = (uint16_t)eport;
-                        update->endpoints[ep_count].is_ipv6 = false;
-                        ep_count++;
-                    }
+                if (ep->valuestring &&
+                    parse_endpoint_str(ep->valuestring, &update->endpoints[ep_count].ip,
+                                       update->endpoints[ep_count].ip6,
+                                       &update->endpoints[ep_count].port,
+                                       &update->endpoints[ep_count].is_ipv6)) {
+                    if (update->endpoints[ep_count].is_ipv6) ep6_count++;
+                    ep_count++;
                 }
             }
             update->endpoint_count = ep_count;
@@ -1310,8 +1345,9 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         char ip_str[16];
         microlink_ip_to_str(update->vpn_ip, ip_str);
-        ESP_LOGI(TAG, "  Peer: %s (%s) derp=%d eps=%d",
-                 update->hostname, ip_str, update->derp_region, update->endpoint_count);
+        ESP_LOGI(TAG, "  Peer: %s (%s) derp=%d eps=%d (%d IPv6)",
+                 update->hostname, ip_str, update->derp_region, update->endpoint_count,
+                 ep6_count);
 
         /* Send to wg_mgr task via queue */
         if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -1388,16 +1424,13 @@ check_removed:
                         cJSON *ep;
                         cJSON_ArrayForEach(ep, endpoints) {
                             if (ep_count >= ML_MAX_ENDPOINTS) break;
-                            if (ep->valuestring) {
-                                unsigned ea, eb, ec, ed, eport;
-                                if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
-                                           &ea, &eb, &ec, &ed, &eport) == 5) {
-                                    update->endpoints[ep_count].ip =
-                                        (ea << 24) | (eb << 16) | (ec << 8) | ed;
-                                    update->endpoints[ep_count].port = (uint16_t)eport;
-                                    update->endpoints[ep_count].is_ipv6 = false;
-                                    ep_count++;
-                                }
+                            if (ep->valuestring &&
+                                parse_endpoint_str(ep->valuestring,
+                                                   &update->endpoints[ep_count].ip,
+                                                   update->endpoints[ep_count].ip6,
+                                                   &update->endpoints[ep_count].port,
+                                                   &update->endpoints[ep_count].is_ipv6)) {
+                                ep_count++;
                             }
                         }
                         update->endpoint_count = ep_count;
@@ -1446,6 +1479,20 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
         }
     }
 
+    /* Global IPv6 of every interface that is up, on disco_sock6's port
+     * (EndpointLocal, as tailscaled lists its interface addresses). No NAT in
+     * front of them: they are the public endpoints too. */
+    uint8_t v6s[4][16];
+    int n6 = ml->disco_local_port6 ? ml_local_ipv6s(v6s, 4) : 0;
+    for (int k = 0; k < n6; k++) {
+        char a6[INET6_ADDRSTRLEN], ep6_str[64];
+        if (!inet_ntop(AF_INET6, v6s[k], a6, sizeof(a6))) continue;
+        snprintf(ep6_str, sizeof(ep6_str), "[%s]:%u", a6, ml->disco_local_port6);
+        cJSON_AddItemToArray(ep_array, cJSON_CreateString(ep6_str));
+        cJSON_AddItemToArray(et_array, cJSON_CreateNumber(1));  /* EndpointLocal */
+        count++;
+    }
+
     /* PPP endpoint (cellular) — use STUN-discovered public IP as our endpoint */
     /* (PPP netif doesn't have a useful local IP for peers — it's behind CGNAT) */
 
@@ -1466,14 +1513,21 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     }
 
     /* STUN public endpoint (IPv6) — only include if it's a real IPv6 address,
-     * not an IPv4-mapped IPv6 (::ffff:x.x.x.x) which is redundant with IPv4. */
-    if (ml->stun_has_ipv6) {
+     * not an IPv4-mapped IPv6 (::ffff:x.x.x.x) which is redundant with IPv4.
+     * Only with disco_sock6: probes from the separate stun_sock6 map another
+     * port, one that does not take DISCO. And not again if it is one of the
+     * interface addresses above (the usual case: no NAT66). */
+    if (ml->stun_has_ipv6 && ml->disco_local_port6) {
         const uint8_t *a = ml->stun_public_ip6;
         /* Check for IPv4-mapped prefix: first 10 bytes zero, bytes 10-11 = 0xff */
         static const uint8_t v4mapped_prefix[12] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff};
         bool is_v4mapped = (memcmp(a, v4mapped_prefix, 12) == 0);
-        if (!is_v4mapped) {
-            uint16_t port6 = ml->stun_public_port6 ? ml->stun_public_port6 : ml->disco_local_port;
+        uint16_t port6 = ml->stun_public_port6 ? ml->stun_public_port6 : ml->disco_local_port6;
+        bool listed = false;
+        for (int k = 0; k < n6 && !listed; k++) {
+            listed = memcmp(a, v6s[k], 16) == 0 && port6 == ml->disco_local_port6;
+        }
+        if (!is_v4mapped && !listed) {
             char ep6_str[64];
             snprintf(ep6_str, sizeof(ep6_str),
                      "[%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x]:%u",
