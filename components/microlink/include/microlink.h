@@ -260,6 +260,20 @@ void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *
 void microlink_ip_to_str(uint32_t ip, char *buf);
 
 /**
+ * @brief Hook: a TCP connection to a DERP relay has just been opened
+ *
+ * Called from the DERP I/O task once per connection, right after the TCP
+ * connect and before the TLS handshake, with the lwIP socket (never an AT /
+ * cellular socket). MicroLink's own definition is weak and does nothing; an
+ * application can define this function to tune the connection, e.g. socket
+ * options or lwIP TCP state such as the send buffer and the retransmission
+ * timer. Every relayed packet rides this one connection, so its TCP behaviour
+ * caps relayed throughput. Must not block, close the socket or change its
+ * O_NONBLOCK / timeout settings.
+ */
+void microlink_derp_socket_hook(int fd);
+
+/**
  * @brief Parse IP string "A.B.C.D" to host byte order uint32
  * @return IP in host byte order, 0 on error
  */

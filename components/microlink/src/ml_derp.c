@@ -56,6 +56,17 @@ static const char *TAG = "ml_derp";
  * is the per-call overhead. The RX side is served between batches. */
 #define DERP_TX_BATCH_BYTES      (16 * 1024)
 static uint8_t *s_tx_batch;   /* PSRAM, allocated on first use */
+/* A TLS write that makes no progress at all for this long means the
+ * connection is dead (B-Box Lite, 2026-11-29). It used to be 500 ms (50 x
+ * 10 ms sleeps): shorter than one lwIP retransmission timeout once the
+ * application floors that timer (microlink_derp_socket_hook), so a single
+ * lost segment would tear the whole DERP connection down and flush the TX
+ * queue. With the timer at 3-5 ticks (1-2.5 s) this leaves room for one
+ * retransmission plus one backoff. */
+#define DERP_WRITE_STALL_MS      5000
+
+/* Default: do nothing. See microlink.h. */
+__attribute__((weak)) void microlink_derp_socket_hook(int fd) { (void)fd; }
 
 /* ============================================================================
  * Custom BIO callbacks for non-blocking TLS I/O
@@ -201,25 +212,52 @@ static esp_err_t derp_recv_frame_header(microlink_t *ml, uint8_t *type,
     return ESP_OK;
 }
 
+/* The socket's send buffer is full: wait until lwIP reports room again, at
+ * most max_ms. Sleeping a fixed 10 ms instead left the link idle part of the
+ * time: at a 15-25 ms round trip the send buffer drains in about one sleep.
+ * (lwIP reports writable once a third to a half of the buffer is free.) */
+static void derp_wait_writable(microlink_t *ml, int max_ms) {
+    int fd = ml->derp.sockfd;
+    if (fd < 0) {
+        vTaskDelay(pdMS_TO_TICKS(max_ms));
+        return;
+    }
+    fd_set ws;
+    FD_ZERO(&ws);
+    FD_SET(fd, &ws);
+    struct timeval tv = { 0, max_ms * 1000 };
+    if (ml_select_fds(fd + 1, NULL, &ws, NULL, &tv) > 0) {
+        vTaskDelay(1);   /* never spin if "writable" and EAGAIN ever disagree */
+    }
+}
+
 /**
  * Write exactly `len` bytes via TLS with WANT_WRITE retry.
- * Returns bytes written on success, -1 on error.
+ * Returns bytes written on success, -1 on error (or no progress for
+ * DERP_WRITE_STALL_MS).
  * No mutex needed — called only from the DERP I/O task.
  */
 static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) {
     size_t written = 0;
-    int retries = 0;
-    const int max_retries = 50;  /* 50 * 10ms = 500ms max */
+    uint64_t stalled_since = 0;   /* 0 = the last call made progress */
 
     while (written < len) {
         int ret = mbedtls_ssl_write(&ml->derp.ssl, data + written, len - written);
         if (ret < 0) {
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
                 ret == MBEDTLS_ERR_SSL_TIMEOUT) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-                if (++retries > max_retries) {
-                    ESP_LOGW(TAG, "TLS write timeout after %d retries", retries);
+                uint64_t now = ml_get_time_ms();
+                if (!stalled_since) {
+                    stalled_since = now;
+                } else if (now - stalled_since > DERP_WRITE_STALL_MS) {
+                    ESP_LOGW(TAG, "TLS write made no progress for %d ms",
+                             (int)(now - stalled_since));
                     return -1;
+                }
+                if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                    derp_wait_writable(ml, 10);
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(10));
                 }
                 continue;
             }
@@ -227,7 +265,7 @@ static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) 
             return -1;
         }
         written += ret;
-        retries = 0;
+        stalled_since = 0;
     }
     return (int)written;
 }
@@ -869,6 +907,10 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         return ESP_FAIL;
     }
     ml_freeaddrinfo(res);
+#if CONFIG_ML_ENABLE_CELLULAR
+    if (!ml_at_socket_is_at_fd(sock))
+#endif
+    microlink_derp_socket_hook(sock);
 
     int64_t t_derp_tcp = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] DERP TCP connect: %lld ms", (t_derp_tcp - t_derp_dns) / 1000);
