@@ -226,9 +226,12 @@ static void derp_wait_writable(microlink_t *ml, int max_ms) {
     FD_ZERO(&ws);
     FD_SET(fd, &ws);
     struct timeval tv = { 0, max_ms * 1000 };
-    if (ml_select_fds(fd + 1, NULL, &ws, NULL, &tv) > 0) {
+    int n = ml_select_fds(fd + 1, NULL, &ws, NULL, &tv);
+    if (n > 0) {
         vTaskDelay(1);   /* never spin if "writable" and EAGAIN ever disagree */
-    }
+    } else if (n < 0) {
+        vTaskDelay(pdMS_TO_TICKS(max_ms));   /* select failed: plain sleep, never spin */
+    }                                         /* n == 0: already waited max_ms */
 }
 
 /**
